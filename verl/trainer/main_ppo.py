@@ -19,41 +19,108 @@ from verl import DataProto
 import torch
 from verl.utils.reward_score import qa_em
 from verl.utils.reward_score import qa_em_shaped
+from verl.utils.reward_score import qa_ig
 from verl.trainer.ppo.ray_trainer import RayPPOTrainer
 import re
 import os
 import numpy as np
 
-def _select_rm_score_fn(data_source):
-    if data_source in ['nq', 'triviaqa', 'popqa', 'hotpotqa', '2wikimultihopqa', 'musique', 'bamboogle']:
-        # SEARCH_R1_SHAPED=0 restores the original sparse outcome reward,
-        # for the shaped-vs-unshaped ablation.
-        if os.environ.get('SEARCH_R1_SHAPED', '1') == '1':
-            return qa_em_shaped.compute_score_shaped
-        return qa_em.compute_score_em
+
+SUPPORTED_SOURCES = ['nq', 'triviaqa', 'popqa', 'hotpotqa', '2wikimultihopqa', 'musique', 'bamboogle']
+
+# Content-level shaping weight, inherited from StepSearch's step_reward_scale.
+# The query-level SES terms already carry their own 0.05 magnitude in
+# qa_em_shaped.py, so they are not rescaled here.
+STEP_REWARD_SCALE = 0.6
+
+
+def _resolve_ses_shaping(config):
+    # SEARCH_R1_SHAPED=0 restores the original sparse outcome reward, for the
+    # shaped-vs-unshaped ablation. When unset, fall back to the config flag.
+    env = os.environ.get('SEARCH_R1_SHAPED', None)
+    if env is not None:
+        return env == '1'
+    if config is not None:
+        return config.trainer.get('ses_shaping', True)
+    return True
+
+
+def _compute_reward(config, solution_str, ground_truth, support_docs, response_str):
+    """Unified reward: outcome + per-round process shaping.
+
+    Returns a dict with ``score`` (final-token outcome), ``answer_correct`` and
+    ``step_scores`` (one per executed search round, aligned with the ``</search>``
+    positions).
+    """
+    answer = qa_ig.extract_solution(solution_str)
+
+    method = config.trainer.get('answer_check_method', 'em') if config is not None else 'em'
+    if method == 'f1':
+        answer_correct = qa_ig.query_f1_score(answer, ground_truth['target'])
     else:
-        raise NotImplementedError
+        answer_correct = 0.0 if answer is None else float(qa_em.em_check(answer, ground_truth['target']))
+
+    # The answer block must be the last thing in the trajectory.
+    outcome = answer_correct if qa_ig.answer_last_check(solution_str) else 0.0
+
+    # Parse the response-only segment so the template's literal <search>/
+    # <information> examples are never counted.
+    resp = response_str if response_str is not None else solution_str
+    pairs = re.findall(r'<search>(.*?)</search>\s*<information>(.*?)</information>', resp, re.DOTALL)
+    queries = [q.strip() for q, _ in pairs]
+    info_blocks = [info.strip() for _, info in pairs]
+
+    step_scores = [0.0] * len(queries)
+
+    # Query-level shaping (SES): encourage exploring search, penalize re-issuing.
+    if _resolve_ses_shaping(config):
+        seen = set()
+        dup = 0
+        for i, q in enumerate(queries):
+            if i < qa_em_shaped.MAX_SEARCHES_FOR_BONUS:
+                step_scores[i] += qa_em_shaped.SEARCH_BONUS
+            ql = q.lower()
+            if ql in seen and dup < qa_em_shaped.MAX_DUPS_FOR_PENALTY:
+                step_scores[i] -= qa_em_shaped.DUP_PENALTY
+                dup += 1
+            seen.add(ql)
+
+    # Content-level shaping (information gain): reward new evidence, penalize
+    # re-seeing documents. Only meaningful when support_docs are available.
+    use_ig = config is not None and config.trainer.get('information_gain', False)
+    use_red = config is not None and config.trainer.get('redundancy_penalty', False)
+    if support_docs and (use_ig or use_red):
+        rounds = [qa_ig.split_docs(b) for b in info_blocks]
+        gains, reds = qa_ig.step_information_gain(rounds, support_docs)
+        for i in range(min(len(step_scores), len(gains))):
+            if use_ig:
+                step_scores[i] += STEP_REWARD_SCALE * gains[i]
+            if use_red:
+                step_scores[i] -= STEP_REWARD_SCALE * reds[i]
+
+    return {'score': outcome, 'answer_correct': answer_correct, 'step_scores': step_scores}
 
 
 class RewardManager():
     """The reward manager.
     """
 
-    def __init__(self, tokenizer, num_examine, format_score=0.) -> None:
+    def __init__(self, tokenizer, num_examine, config=None, format_score=0.) -> None:
         self.tokenizer = tokenizer
         self.num_examine = num_examine  # the number of batches of decoded responses to print to the console
+        self.config = config
         self.format_score = format_score
 
     def __call__(self, data: DataProto):
-        """We will expand this function gradually based on the available datasets"""
+        """Compute token-level rewards: outcome on the last token, step shaping
+        on each ``</search>`` position. Returns a single tensor, matching the
+        ``token_level_scores`` contract expected by ray_trainer."""
 
         # If there is rm score, we directly return rm score. Otherwise, we compute via rm_score_fn
         if 'rm_scores' in data.batch.keys():
             return data.batch['rm_scores']
 
         reward_tensor = torch.zeros_like(data.batch['responses'], dtype=torch.float32)
-
-        # all_scores = []
 
         already_print_data_sources = {}
 
@@ -77,15 +144,23 @@ class RewardManager():
             response_str = self.tokenizer.decode(valid_response_ids)
 
             ground_truth = data_item.non_tensor_batch['reward_model']['ground_truth']
-
-            # select rm_score
             data_source = data_item.non_tensor_batch['data_source']
-            compute_score_fn = _select_rm_score_fn(data_source)
 
-            score = compute_score_fn(solution_str=sequences_str, ground_truth=ground_truth, format_score=self.format_score, response_str=response_str)
+            if data_source not in SUPPORTED_SOURCES:
+                raise NotImplementedError(f"Unsupported data_source: {data_source}")
 
-            reward_tensor[i, valid_response_length - 1] = score
-            # all_scores.append(score)
+            extra_info = data_item.non_tensor_batch.get('extra_info', {}) or {}
+            support_docs = extra_info.get('support_docs', []) if isinstance(extra_info, dict) else []
+
+            result = _compute_reward(
+                self.config, sequences_str, ground_truth, support_docs, response_str
+            )
+
+            reward_tensor[i, valid_response_length - 1] = result['score']
+
+            if result['step_scores']:
+                step_tensor = self._compute_step_reward_tensor(valid_response_ids, result['step_scores'])
+                reward_tensor[i, :step_tensor.shape[0]] += step_tensor
 
             if data_source not in already_print_data_sources:
                 already_print_data_sources[data_source] = 0
@@ -93,15 +168,23 @@ class RewardManager():
             if already_print_data_sources[data_source] < self.num_examine:
                 already_print_data_sources[data_source] += 1
                 print(sequences_str)
-        
-        # print(f"[DEBUG] all_scores: {all_scores}")
-        # print(f"[DEBUG] all_scores shape: {np.array(all_scores).shape}")
-        # print(f"[DEBUG] all_scores mean: {np.mean(all_scores)}")
-        # print(f"[DEBUG] all_scores max: {np.max(all_scores)}")
-        # print(f"[DEBUG] all_scores min: {np.min(all_scores)}")
-        # print(f"[DEBUG] all_scores std: {np.std(all_scores)}")
 
         return reward_tensor
+
+    def _compute_step_reward_tensor(self, valid_response_ids, step_scores):
+        """Place each round's process reward on the token ending ``</search>``."""
+        response = self.tokenizer.decode(valid_response_ids)
+        search_end_indices = [
+            m.start() + m.group().find('</search>') + len('</search>')
+            for m in re.finditer(r'<search>.*?</search>\s*<information>.*?</information>', response, re.DOTALL)
+        ]
+
+        tensor = torch.zeros(valid_response_ids.shape[0], dtype=torch.float32)
+        for i in range(min(len(step_scores), len(search_end_indices))):
+            pos = len(self.tokenizer.encode(response[:search_end_indices[i]], add_special_tokens=False)) - 1
+            if 0 <= pos < tensor.shape[0]:
+                tensor[pos] = step_scores[i]
+        return tensor
 
 
 import ray
@@ -187,10 +270,10 @@ def main_task(config):
         role_worker_mapping[Role.RewardModel] = ray.remote(RewardModelWorker)
         mapping[Role.RewardModel] = global_pool_id
 
-    reward_fn = RewardManager(tokenizer=tokenizer, num_examine=0)
+    reward_fn = RewardManager(tokenizer=tokenizer, num_examine=0, config=config)
 
     # Note that we always use function-based RM for validation
-    val_reward_fn = RewardManager(tokenizer=tokenizer, num_examine=1)
+    val_reward_fn = RewardManager(tokenizer=tokenizer, num_examine=1, config=config)
 
     resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=mapping)
     trainer = RayPPOTrainer(config=config,
