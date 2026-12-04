@@ -1,4 +1,4 @@
-# Search-R1-SES
+# TrajSES
 
 Trajectory-aware reward shaping for search-augmented LLM post-training, built on
 [Search-R1](https://github.com/PeterGriffinJin/Search-R1).
@@ -24,7 +24,7 @@ matter when an agent is actually served rather than just evaluated.
 
 ## What this project does
 
-Search-R1-SES reproduces the Search-R1 pipeline — reinforcement learning that
+TrajSES reproduces the Search-R1 pipeline — reinforcement learning that
 teaches a base LLM to interleave reasoning and search-engine calls — and replaces
 its sparse, outcome-only reward with dense, trajectory-aware process rewards:
 
