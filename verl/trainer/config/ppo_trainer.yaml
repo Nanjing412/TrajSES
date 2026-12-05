@@ -1,4 +1,5 @@
 data:
+  val_drop_last: true
   tokenizer: null
   train_files: ~/data/rlhf/gsm8k/train.parquet
   val_files: ~/data/rlhf/gsm8k/test.parquet

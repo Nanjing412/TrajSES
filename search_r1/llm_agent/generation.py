@@ -74,8 +74,22 @@ class LLMGenerationManager:
         responses = self._batch_tokenize(responses_str)
         return responses, responses_str
 
-    def _process_next_obs(self, next_obs: List[str]) -> torch.Tensor:
+    def _process_next_obs(self, next_obs: List[str], paper_scoped=False) -> torch.Tensor:
         """Process next observations from environment."""
+        if paper_scoped:
+            # Keep whole paragraphs and the closing tag within the observation budget.
+            for i, observation in enumerate(next_obs):
+                match = re.fullmatch(r"\s*<information>(.*?)</information>\s*", observation, re.DOTALL)
+                if match is None:
+                    continue
+                if len(self.tokenizer.encode(observation, add_special_tokens=False)) <= self.config.max_obs_length:
+                    continue
+                kept = []
+                for paragraph in match.group(1).splitlines():
+                    candidate = "\n\n<information>" + "\n".join([*kept, paragraph]) + "</information>\n\n"
+                    if len(self.tokenizer.encode(candidate, add_special_tokens=False)) <= self.config.max_obs_length:
+                        kept.append(paragraph)
+                next_obs[i] = "\n\n<information>" + "\n".join(kept) + "</information>\n\n"
         
         next_obs_ids = self.tokenizer(
             next_obs, 
@@ -217,7 +231,7 @@ class LLMGenerationManager:
         padded_output.batch = trimmed_batch
         return padded_output
 
-    def run_llm_loop(self, gen_batch, initial_input_ids: torch.Tensor) -> Tuple[Dict, Dict]:
+    def run_llm_loop(self, gen_batch, initial_input_ids: torch.Tensor, paper_ids=None) -> Tuple[Dict, Dict]:
         """Run main LLM generation loop."""
         
         original_left_side = {'input_ids': initial_input_ids[:, -self.config.max_start_length:]}
@@ -251,7 +265,7 @@ class LLMGenerationManager:
 
             # Execute in environment and process observations
             next_obs, dones, valid_action, is_search = self.execute_predictions(
-                responses_str, self.tokenizer.pad_token, active_mask
+                responses_str, self.tokenizer.pad_token, active_mask, paper_ids=paper_ids
             )
             
             curr_active_mask = torch.tensor([not done for done in dones], dtype=torch.bool)
@@ -261,7 +275,7 @@ class LLMGenerationManager:
             valid_action_stats += torch.tensor(valid_action, dtype=torch.int)
             valid_search_stats += torch.tensor(is_search, dtype=torch.int)
 
-            next_obs_ids = self._process_next_obs(next_obs)
+            next_obs_ids = self._process_next_obs(next_obs, paper_scoped=paper_ids is not None)
             
             # Update states
             rollings = self._update_rolling_state(
@@ -350,7 +364,8 @@ class LLMGenerationManager:
         
         return final_output
 
-    def execute_predictions(self, predictions: List[str], pad_token: str, active_mask=None, do_search=True) -> List[str]:
+    def execute_predictions(self, predictions: List[str], pad_token: str, active_mask=None, do_search=True,
+                            paper_ids=None) -> List[str]:
         """
         Execute predictions across multiple environments.
         NOTE: the function is the actual `step` function in the environment
@@ -367,12 +382,15 @@ class LLMGenerationManager:
         cur_actions, contents = self.postprocess_predictions(predictions)
         next_obs, dones, valid_action, is_search = [], [], [], []
         
-        search_queries = [content for action, content in zip(cur_actions, contents) if action == 'search']
-        if do_search:
-            search_results = self.batch_search(search_queries)
-            assert len(search_results) == sum([1 for action in cur_actions if action == 'search'])
-        else:
-            search_results = [''] * sum([1 for action in cur_actions if action == 'search'])
+        search_indices = [i for i, action in enumerate(cur_actions) if active_mask[i] and action == 'search']
+        search_results = {}
+        if do_search and search_indices:
+            queries = [contents[i] for i in search_indices]
+            scopes = [paper_ids[i] for i in search_indices] if paper_ids is not None else None
+            results = self.batch_search(queries, scopes)
+            if len(results) != len(search_indices):
+                raise ValueError("Retriever must return one result per query")
+            search_results = dict(zip(search_indices, results))
 
         for i, (action, active) in enumerate(zip(cur_actions, active_mask)):
             
@@ -388,10 +406,10 @@ class LLMGenerationManager:
                     valid_action.append(1)
                     is_search.append(0)
                 elif action == 'search':
-                    next_obs.append(f'\n\n<information>{search_results.pop(0).strip()}</information>\n\n')
+                    next_obs.append(f'\n\n<information>{search_results.get(i, "").strip()}</information>\n\n')
                     dones.append(0)
-                    valid_action.append(1)
-                    is_search.append(1)
+                    valid_action.append(int(do_search))
+                    is_search.append(int(do_search))
                 else:
                     next_obs.append(f'\nMy previous action is invalid. \
 If I want to search, I should put the query between <search> and </search>. \
@@ -399,8 +417,6 @@ If I want to give the final answer, I should put the answer between <answer> and
                     dones.append(0)
                     valid_action.append(0)
                     is_search.append(0)
-            
-        assert len(search_results) == 0
             
         return next_obs, dones, valid_action, is_search
 
@@ -435,7 +451,7 @@ If I want to give the final answer, I should put the answer between <answer> and
             
         return actions, contents
 
-    def batch_search(self, queries: List[str] = None) -> str:
+    def batch_search(self, queries: List[str] = None, paper_ids=None) -> List[str]:
         """
         Batchified search for queries.
         Args:
@@ -443,11 +459,11 @@ If I want to give the final answer, I should put the answer between <answer> and
         Returns:
             search results which is concatenated into a string
         """
-        results = self._batch_search(queries)['result']
+        results = self._batch_search(queries, paper_ids)['result']
         
         return [self._passages2string(result) for result in results]
 
-    def _batch_search(self, queries):
+    def _batch_search(self, queries, paper_ids=None):
         
         payload = {
             "queries": queries,
@@ -455,7 +471,11 @@ If I want to give the final answer, I should put the answer between <answer> and
             "return_scores": True
         }
         
-        return requests.post(self.config.search_url, json=payload).json()
+        if paper_ids is not None:
+            payload["paper_ids"] = paper_ids
+        response = requests.post(self.config.search_url, json=payload, timeout=60)
+        response.raise_for_status()
+        return response.json()
 
     def _passages2string(self, retrieval_result):
         format_reference = ''

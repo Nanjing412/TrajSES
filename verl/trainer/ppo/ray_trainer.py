@@ -410,7 +410,7 @@ class RayPPOTrainer(object):
         self.val_dataloader = DataLoader(dataset=self.val_dataset,
                                          batch_size=self.config.data.val_batch_size,
                                          shuffle=False,
-                                         drop_last=True,
+                                         drop_last=self.config.data.get('val_drop_last', True),
                                          collate_fn=collate_fn)
 
         print(f'Size of train dataloader: {len(self.train_dataloader)}')
@@ -441,6 +441,7 @@ class RayPPOTrainer(object):
         import torch
         reward_tensor_lst = []
         data_source_lst = []
+        qasper_metrics = []
 
         gen_config = GenerationConfig(
             max_turns=self.config.max_turns,
@@ -515,6 +516,7 @@ class RayPPOTrainer(object):
                         final_gen_batch_output = generation_manager.run_llm_loop(
                             gen_batch=test_gen_batch,
                             initial_input_ids=first_input_ids,
+                            paper_ids=test_batch.non_tensor_batch.get('paper_id'),
                         )
                     
                     test_batch = test_batch.union(final_gen_batch_output)
@@ -524,7 +526,10 @@ class RayPPOTrainer(object):
                     
                     # evaluate using reward_function
                     # for certain reward function (e.g. sandbox), the generation can overlap with reward
-                    reward_tensor = self.val_reward_fn(test_batch)
+                    if 'paper_id' in test_batch.non_tensor_batch:
+                        reward_tensor = self.val_reward_fn(test_batch, qasper_metrics=qasper_metrics)
+                    else:
+                        reward_tensor = self.val_reward_fn(test_batch)
 
                     reward_tensor_lst.append(reward_tensor)
                     data_source_lst.append(test_batch.non_tensor_batch.get('data_source', ['unknown'] * reward_tensor.shape[0]))
@@ -543,6 +548,9 @@ class RayPPOTrainer(object):
         metric_dict = {}
         for data_source, rewards in data_source_reward.items():
             metric_dict[f'val/test_score/{data_source}'] = np.mean(rewards)
+        if qasper_metrics:
+            for name in qasper_metrics[0]:
+                metric_dict[f'val/qasper/{name}'] = np.mean([row[name] for row in qasper_metrics])
 
         return metric_dict
 
@@ -729,6 +737,7 @@ class RayPPOTrainer(object):
                             final_gen_batch_output = generation_manager.run_llm_loop(
                                 gen_batch=gen_batch,
                                 initial_input_ids=first_input_ids,
+                                paper_ids=batch.non_tensor_batch.get('paper_id'),
                             )
 
                         # final_gen_batch_output.batch.apply(lambda x: x.long(), inplace=True)

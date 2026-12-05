@@ -26,7 +26,7 @@ import os
 import numpy as np
 
 
-SUPPORTED_SOURCES = ['nq', 'triviaqa', 'popqa', 'hotpotqa', '2wikimultihopqa', 'musique', 'bamboogle']
+SUPPORTED_SOURCES = ['nq', 'triviaqa', 'popqa', 'hotpotqa', '2wikimultihopqa', 'musique', 'bamboogle', 'qasper']
 
 # Content-level shaping weight, inherited from StepSearch's step_reward_scale.
 # The query-level SES terms already carry their own 0.05 magnitude in
@@ -101,6 +101,25 @@ def _compute_reward(config, solution_str, ground_truth, support_docs, response_s
     return {'score': outcome, 'answer_correct': answer_correct, 'step_scores': step_scores}
 
 
+def _qasper_metrics(solution, response, targets, evidence_sets, search_count):
+    answer = qa_ig.extract_solution(solution) if qa_ig.answer_last_check(solution) else None
+    blocks = qa_ig.extract_information_blocks(response)
+    retrieved = {paragraph_id for block in blocks
+                 for paragraph_id in re.findall(r'(?:^|\n)Doc \d+\(Title: (P\d+)\)', block)}
+    recall = max(
+        (sum(bool(retrieved.intersection(alternatives.split('|'))) for alternatives in gold) / len(gold)
+         for gold in evidence_sets if len(gold)),
+        default=0.0,
+    )
+    queries = [query.lower() for query in qa_ig.extract_search_queries(response)[:search_count]]
+    return {
+        'answer_f1': qa_ig.query_f1_score(answer, targets),
+        'evidence_recall': recall,
+        'mean_searches': search_count,
+        'repeat_query_rate': (len(queries) - len(set(queries))) / search_count if search_count else 0.0,
+    }
+
+
 class RewardManager():
     """The reward manager.
     """
@@ -111,7 +130,7 @@ class RewardManager():
         self.config = config
         self.format_score = format_score
 
-    def __call__(self, data: DataProto):
+    def __call__(self, data: DataProto, qasper_metrics=None):
         """Compute token-level rewards: outcome on the last token, step shaping
         on each ``</search>`` position. Returns a single tensor, matching the
         ``token_level_scores`` contract expected by ray_trainer."""
@@ -149,12 +168,19 @@ class RewardManager():
             if data_source not in SUPPORTED_SOURCES:
                 raise NotImplementedError(f"Unsupported data_source: {data_source}")
 
-            extra_info = data_item.non_tensor_batch.get('extra_info', {}) or {}
-            support_docs = extra_info.get('support_docs', []) if isinstance(extra_info, dict) else []
+            extra_info = data_item.non_tensor_batch.get('extra_info', {})
+            extra_info = extra_info if isinstance(extra_info, dict) else {}
+            support_docs = extra_info.get('support_docs')
+            support_docs = list(support_docs) if support_docs is not None else []
 
             result = _compute_reward(
                 self.config, sequences_str, ground_truth, support_docs, response_str
             )
+            if qasper_metrics is not None and data_source == 'qasper':
+                qasper_metrics.append(_qasper_metrics(
+                    sequences_str, response_str, ground_truth['target'], extra_info['evidence_sets'],
+                    data.meta_info['valid_search_stats'][i],
+                ))
 
             reward_tensor[i, valid_response_length - 1] = result['score']
 
