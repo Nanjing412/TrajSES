@@ -1,4 +1,4 @@
-"""Compare one-shot and adaptive paper retrieval with a frozen local model."""
+"""Compare paper retrieval strategies with a frozen local model."""
 
 import argparse
 import json
@@ -13,6 +13,15 @@ import pyarrow.parquet as pq
 import requests
 
 from search_r1.search.paper_retrieval import PaperRetriever
+
+
+ARMS = {
+    "no_search": (0, 0),
+    "single3": (3, 0),
+    "single": (6, 0),
+    "adaptive": (3, 1),
+    "agent": (0, 2),
+}
 
 
 def request(port, route, payload):
@@ -43,8 +52,10 @@ class Evaluation:
                 documents.append((paragraph_id, passage))
         return documents, tokens
 
-    def generate(self, title, question, documents, allow_search):
-        evidence = "".join(passage for _, passage in documents) or "(No matching passages.)"
+    def generate(self, title, question, documents, allow_search, *, searched=True):
+        evidence = "".join(passage for _, passage in documents)
+        if not evidence:
+            evidence = "(No matching passages.)" if searched else "(No searches have been run.)"
         system = (
             "Answer the question about the specified research paper using the supplied passages. "
             "Use the shortest supported answer. Separate multiple spans with commas. "
@@ -105,23 +116,33 @@ class Evaluation:
                 raise
             return {"action": "answer", "text": "", "parse_failure": True}, usage
 
-    def run_arm(self, paper_id, title, question, row, adaptive):
+    def run_arm(self, paper_id, title, question, row, mode):
         started = perf_counter()
-        queries = [question]
-        documents, tokens = self.search(paper_id, question, 3 if adaptive else 6, self.args.budget)
-        decision, usage = self.generate(title, question, documents, allow_search=adaptive)
-        generated = usage["completion_tokens"]
-        prompted = usage["prompt_tokens"]
-        if decision["action"] == "search":
-            query = decision["text"].strip()
-            if query:
-                queries.append(query)
-                second, second_tokens = self.search(paper_id, query, 3, self.args.budget - tokens)
-                documents.extend(second)
-                tokens += second_tokens
-            decision, usage = self.generate(title, question, documents, allow_search=False)
+        initial_topk, model_searches = ARMS[mode]
+        queries, documents, tokens = [], [], 0
+        if initial_topk:
+            queries.append(question)
+            documents, tokens = self.search(paper_id, question, initial_topk, self.args.budget)
+        generated = prompted = 0
+        for turn in range(model_searches + 1):
+            allow_search = turn < model_searches and (mode == "adaptive" or tokens < self.args.budget)
+            decision, usage = self.generate(title, question, documents, allow_search=allow_search,
+                                            searched=bool(queries))
             generated += usage["completion_tokens"]
             prompted += usage["prompt_tokens"]
+            if decision["action"] == "answer":
+                break
+            query = decision["text"].strip()
+            if not query:
+                decision, usage = self.generate(title, question, documents, allow_search=False,
+                                                searched=bool(queries))
+                generated += usage["completion_tokens"]
+                prompted += usage["prompt_tokens"]
+                break
+            queries.append(query)
+            hits, hit_tokens = self.search(paper_id, query, 3, self.args.budget - tokens)
+            documents.extend(hits)
+            tokens += hit_tokens
         targets = row["reward_model"]["ground_truth"]["target"]
         seen = {paragraph_id for paragraph_id, _ in documents}
         recall = max(sum(bool(seen.intersection(group.split("|"))) for group in gold) / len(gold)
@@ -145,9 +166,11 @@ class Evaluation:
         paper_id = row["paper_id"]
         prompt = row["prompt"][0]["content"]
         title, question = prompt.split("\nPaper: ", 1)[1].split("\nQuestion: ", 1)
-        # Alternate execution order to balance the benefit of cached prompts.
-        order = ("single", "adaptive") if index % 2 == 0 else ("adaptive", "single")
-        arms = {mode: self.run_arm(paper_id, title, question, row, adaptive=mode == "adaptive") for mode in order}
+        # Rotate execution order to balance the benefit of cached prompts.
+        modes = self.args.arms
+        offset = index % len(modes)
+        order = modes[offset:] + modes[:offset]
+        arms = {mode: self.run_arm(paper_id, title, question, row, mode) for mode in order}
         return {"question_id": row["extra_info"]["question_id"], "paper_id": paper_id,
                 "question": question, "references": row["reward_model"]["ground_truth"]["target"], **arms}
 
@@ -160,11 +183,14 @@ def main():
     parser.add_argument("--port", type=int, default=8091)
     parser.add_argument("--budget", type=int, default=1536, help="Total evidence token cap per question")
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--arms", nargs="+", choices=ARMS)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--resume", action="store_true", help="Continue an incomplete JSONL run")
     args = parser.parse_args()
+    if args.arms and len(set(args.arms)) != len(args.arms):
+        parser.error("--arms must not contain duplicates")
     rows = pq.read_table(args.data_dir / f"{args.split}.parquet").to_pylist()
     if args.limit is not None:
         rows = random.Random(args.seed).sample(rows, min(args.limit, len(rows)))
@@ -174,7 +200,9 @@ def main():
     evaluator = Evaluation(args)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     config = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()
-              if key != "resume"}
+              if key != "resume" and not (key == "arms" and value is None)}
+    if args.arms is None:
+        args.arms = ["single", "adaptive"]
     results = []
     if args.resume:
         with args.out.open(encoding="utf-8") as previous:
@@ -204,7 +232,7 @@ def main():
         metrics = ("answer_f1", "evidence_recall", "searches", "retrieval_tokens",
                    "prompt_tokens", "generated_tokens", "seconds")
         summary = {mode: {key: sum(row[mode][key] for row in results) / len(results) for key in metrics}
-                   for mode in ("single", "adaptive")}
+                   for mode in args.arms}
         output.write(json.dumps({"summary": summary}) + "\n")
         print(json.dumps(summary, indent=2))
 
